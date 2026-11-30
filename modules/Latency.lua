@@ -32,8 +32,54 @@ local lsmlist = AceGUIWidgetLSMlists
 -- Upvalues
 local GetTime = GetTime
 local unpack = unpack
+local issecretvalue = issecretvalue
 
-local lagbox, lagtext, db, timeDiff, lastCastChangeTime, sendTime, alignoutside
+-- How the client reports a cast: the moment it issues the cast (on the key press, or when a queued press is released at
+-- the end of the previous cast) the GCD starts and CURRENT_SPELL_CAST_CHANGED fires. UNIT_SPELLCAST_SENT does NOT fire
+-- then: it fires together with UNIT_SPELLCAST_START when the server's answer arrives, a full round trip later.
+-- So latency is measured from the moment the cast was issued, not from SENT.
+
+-- A cast-change stamp older than this when SENT arrives can't be this cast's round trip.
+local MAX_LATENCY = 1.5
+
+local lagbox, lagtext, db, timeDiff, alignoutside
+-- Latest CURRENT_SPELL_CAST_CHANGED, and whether a GCD from an earlier spell was already running at that moment
+-- (a press queued behind that GCD, so the time from it includes the wait for the GCD).
+local lastCastChangeTime, castChangeDuringGCD
+-- Frame time of the previous UNIT_SPELLCAST_SENT; a GCD that started after it belongs to the cast being answered now.
+local lastSentTime
+-- When the cast answered by the last SENT was issued, waiting for its cast start. pendingQueued: measured from a press
+-- queued behind a GCD, so it may include that wait.
+local pendingTime, pendingGUID, pendingQueued
+-- Most recent latency measured on a cast that wasn't queued, used when a cast can't be measured itself.
+local lastLatency
+
+-- The GCD's start time and duration can be secret in combat; isActive never is. So the GCD is watched frame by frame
+-- while it runs: gcdActiveSince is the first frame of the current unbroken GCD stretch, nil when none is running.
+local GCD_SPELL_ID = Quartz3.IsForever and 29515 or 61304
+local gcdWatcher = CreateFrame("Frame")
+local gcdActiveSince
+
+local function gcdIsActive()
+	local cooldown = C_Spell.GetSpellCooldown(GCD_SPELL_ID)
+	return cooldown and cooldown.isActive
+end
+
+local function watchGCD()
+	if gcdIsActive() then
+		gcdActiveSince = gcdActiveSince or GetTime()
+	else
+		gcdActiveSince = nil
+		gcdWatcher:SetScript("OnUpdate", nil)
+	end
+end
+
+local function startGCDWatch()
+	if not gcdActiveSince and gcdIsActive() then
+		gcdActiveSince = GetTime()
+		gcdWatcher:SetScript("OnUpdate", watchGCD)
+	end
+end
 
 local getOptions
 
@@ -71,7 +117,10 @@ function Latency:OnEnable()
 	self:RegisterEvent("CURRENT_SPELL_CAST_CHANGED")
 	self:RegisterEvent("UNIT_SPELLCAST_SENT")
 	self:RegisterEvent("UNIT_SPELLCAST_INTERRUPTED")
-	self:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+	self:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", "ClearPendingCast")
+	self:RegisterEvent("UNIT_SPELLCAST_FAILED", "ClearPendingCast")
+	self:RegisterEvent("UNIT_SPELLCAST_FAILED_QUIET", "ClearPendingCast")
+	self:RegisterEvent("SPELL_UPDATE_COOLDOWN", startGCDWatch)
 	media.RegisterCallback(self, "LibSharedMedia_SetGlobal", function(mtype, override)
 		if mtype == "statusbar" then
 			lagbox:SetTexture(media:Fetch("statusbar", override))
@@ -86,47 +135,111 @@ function Latency:OnEnable()
 	self:ApplySettings()
 end
 
-function Latency:OnDisable()
-	media.UnregisterCallback(self, "LibSharedMedia_SetGlobal")
+local function clearPending()
+	pendingTime, pendingGUID, pendingQueued = nil, nil, nil
+end
+
+local function hideLag()
+	timeDiff = nil
 	lagbox:Hide()
 	lagtext:Hide()
 end
 
+function Latency:OnDisable()
+	media.UnregisterCallback(self, "LibSharedMedia_SetGlobal")
+	clearPending()
+	lastCastChangeTime, castChangeDuringGCD, lastSentTime, lastLatency = nil, nil, nil, nil
+	gcdActiveSince = nil
+	gcdWatcher:SetScript("OnUpdate", nil)
+	hideLag()
+end
+
 function Latency:CURRENT_SPELL_CAST_CHANGED(event)
-	lastCastChangeTime = GetTime()
+	local now = GetTime()
+	-- Stamp a GCD that starts with this cast change on this very frame.
+	startGCDWatch()
+	lastCastChangeTime = now
+	castChangeDuringGCD = gcdActiveSince ~= nil and gcdActiveSince < now
 end
 
-function Latency:UNIT_SPELLCAST_SENT(event, unit)
+function Latency:UNIT_SPELLCAST_SENT(event, unit, target, castGUID)
 	if unit ~= "player" and unit ~= "vehicle" then
 		return
 	end
-	sendTime = lastCastChangeTime
-	lastCastChangeTime = nil
+	local now = GetTime()
+	startGCDWatch()
+	clearPending()
+	if gcdActiveSince and gcdActiveSince < now and (not lastSentTime or gcdActiveSince > lastSentTime) then
+		-- This cast's own GCD: it started the moment the client issued the cast.
+		pendingTime, pendingQueued = gcdActiveSince, false
+	elseif lastCastChangeTime and lastCastChangeTime < now and now - lastCastChangeTime <= MAX_LATENCY then
+		-- Off the GCD, or queued straight behind another spell's GCD so its own GCD start can't be told apart.
+		pendingTime, pendingQueued = lastCastChangeTime, castChangeDuringGCD
+	end
+	if pendingTime then
+		pendingGUID = not issecretvalue(castGUID) and castGUID or nil
+	end
+	lastSentTime = now
+	lastCastChangeTime, castChangeDuringGCD = nil, nil
 end
 
-function Latency:UNIT_SPELLCAST_SUCCEEDED(event, unit)
-	if unit ~= "player" and unit ~= "vehicle" then
+-- Only the cast that was sent may drop its pending time (an instant succeeding, a cast failing); results for other
+-- casts, like the previous cast or a triggered spell, must not take it away from the cast it belongs to.
+function Latency:ClearPendingCast(event, unit, castGUID)
+	if (unit ~= "player" and unit ~= "vehicle") or not pendingTime then
 		return
 	end
-	sendTime = nil
+	if pendingGUID and castGUID and not issecretvalue(castGUID) and castGUID ~= pendingGUID then
+		return
+	end
+	clearPending()
+end
+
+-- Channel and empower starts don't reliably carry the castGUID of their SENT; a normal cast start does.
+local function startMatchesPending(bar, guid)
+	if not pendingGUID or not bar.casting or bar.chargeSpell then
+		return true
+	end
+	if not guid or issecretvalue(guid) or guid == "" then
+		return true
+	end
+	return guid == pendingGUID
 end
 
 function Latency:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 	self.hooks[object].UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 
 	if bar.hasSecretTiming then
-		lagbox:Hide()
-		lagtext:Hide()
-		sendTime = nil
+		clearPending()
+		hideLag()
 		return
 	end
 
-	local startTime, endTime = bar.startTime, bar.endTime
-	if not sendTime or not endTime then return end
+	local lag
+	if pendingTime and startMatchesPending(bar, guid) then
+		lag = GetTime() - pendingTime
+		if pendingQueued then
+			-- Measured from a press made during another spell's GCD, so it may include the wait for that GCD.
+			if lastLatency and lastLatency < lag then
+				lag = lastLatency
+			end
+		else
+			lastLatency = lag
+		end
+		-- after using it, clear it, or we might end up with a spell with a much too high latency
+		clearPending()
+	else
+		lag = lastLatency
+	end
 
-	timeDiff = GetTime() - sendTime
-	local castlength = endTime - startTime
-	timeDiff = timeDiff > castlength and castlength or timeDiff
+	local startTime, endTime = bar.startTime, bar.endTime
+	local castlength = endTime and startTime and (endTime - startTime)
+	if not lag or lag <= 0 or not castlength or castlength <= 0 then
+		hideLag()
+		return
+	end
+
+	timeDiff = lag > castlength and castlength or lag
 	local perc = timeDiff / castlength
 
 	lagbox:ClearAllPoints()
@@ -191,9 +304,6 @@ function Latency:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 	else
 		lagtext:Hide()
 	end
-
-	-- after using it, clear it, or we might end up with a spell with a much too high latency
-	sendTime = nil
 end
 
 function Latency:UNIT_SPELLCAST_DELAYED(object, bar, unit)
@@ -211,10 +321,11 @@ function Latency:UNIT_SPELLCAST_DELAYED(object, bar, unit)
 	end
 end
 
-function Latency:UNIT_SPELLCAST_INTERRUPTED(event, unit)
+function Latency:UNIT_SPELLCAST_INTERRUPTED(event, unit, castGUID)
 	if unit ~= "player" and unit ~= "vehicle" then
 		return
 	end
+	self:ClearPendingCast(event, unit, castGUID)
 	lagbox:Hide()
 	lagtext:Hide()
 end
